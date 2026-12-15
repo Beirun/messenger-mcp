@@ -7,7 +7,12 @@ use rmcp::{
 };
 use tracing_subscriber::EnvFilter;
 
-use messenger_cli::{auth, browser, client, login};
+use messenger_cli::{
+    auth, browser, client, login,
+    time::{format_ms, parse_time},
+};
+
+const MAX_READ_LIMIT: u32 = 500;
 
 use auth::CookieJar;
 use client::Client;
@@ -22,8 +27,13 @@ struct Messenger {
 struct ReadMessagesArgs {
     /// Chat or thread id
     chat_id: String,
-    /// Maximum number of messages to return (1 to 100)
+    /// Maximum number of messages to return (1 to 500 on the gateway, 1 to 100 in the browser).
+    /// The gateway pages back through older messages until it has that many.
     limit: Option<u32>,
+    /// Only messages from this time on: RFC 3339, or YYYY-MM-DD / YYYY-MM-DD HH:MM in local time
+    since: Option<String>,
+    /// Only messages from before this time (same formats); use it to read further back
+    before: Option<String>,
     /// Use browser for encrypted conversations, gateway for supported conversations
     backend: Option<ReadBackend>,
 }
@@ -192,6 +202,8 @@ impl Messenger {
         Parameters(ReadMessagesArgs {
             chat_id,
             limit,
+            since,
+            before,
             backend,
         }): Parameters<ReadMessagesArgs>,
     ) -> Result<CallToolResult, McpError> {
@@ -202,9 +214,27 @@ impl Messenger {
             )]));
         }
         let limit = limit.unwrap_or(20);
-        if !(1..=100).contains(&limit) {
+        let browser_read = matches!(backend, Some(ReadBackend::Browser));
+        let max = if browser_read { 100 } else { MAX_READ_LIMIT };
+        if !(1..=max).contains(&limit) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "limit must be between 1 and {max}"
+            ))]));
+        }
+        let (since_ms, before_ms) = match (
+            since.as_deref().map(parse_time).transpose(),
+            before.as_deref().map(parse_time).transpose(),
+        ) {
+            (Ok(since_ms), Ok(before_ms)) => (since_ms, before_ms),
+            (Err(err), _) | (_, Err(err)) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "{err:#}"
+                ))]));
+            }
+        };
+        if browser_read && (since_ms.is_some() || before_ms.is_some()) {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "limit must be between 1 and 100",
+                "since and before need the gateway backend",
             )]));
         }
         let path = match auth::cookies_path() {
@@ -229,7 +259,7 @@ impl Messenger {
                 ))]));
             }
         };
-        if matches!(backend, Some(ReadBackend::Browser)) {
+        if browser_read {
             return match browser::read_messages(&chat_id, limit as usize, &jar).await {
                 Ok(messages) => {
                     let mut lines = vec![format!(
@@ -257,7 +287,10 @@ impl Messenger {
                 ))]));
             }
         };
-        match client.read_messages(&chat_id, limit as usize, 1).await {
+        match client
+            .read_history(&chat_id, limit as usize, before_ms, since_ms, 1)
+            .await
+        {
             Ok(messages) if messages.is_empty() => {
                 Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                     "no messages returned for {chat_id}; it may be an end-to-end encrypted chat, which is not supported yet"
@@ -433,12 +466,6 @@ impl Messenger {
             ))])),
         }
     }
-}
-
-fn format_ms(ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| "-".to_string())
 }
 
 #[tool_handler]
